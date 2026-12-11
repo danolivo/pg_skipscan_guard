@@ -107,16 +107,20 @@ WHERE part = 0 AND (record_type = 3 OR record_type = 5)
 PostgreSQL 18 turns the `OR` into `record_type = ANY('{3,5}')`, which becomes
 a skip-scan key behind `period`. Each probe of a nested loop is then charged
 for about `ndistinct(period) * 2` descents, although one dimension holds a
-handful of rows and periods. With 141 probes into a 7-million-row register
-(9 306 periods per probe in the estimate, 11 in reality) the planner chose
-a hash join over the 2 million rows of the two record types: 1 181 ms instead
-of 7.4 ms for the nested loop. `btcostestimate()` falls back to range-scan
+handful of rows and periods. `btcostestimate()` falls back to range-scan
 costing only when the descents exceed the number of index pages, so large
 indexes are the ones hit.
 
-The regression test reproduces it on 500 000 rows; on 3 million rows the
-guard changes 399 ms (hash semi join over a bitmap scan of 1.2 M rows) into
-4.7 ms (nested loop, 141 index searches for 141 probes).
+In a synthetic register of 3 million rows (300 000 dimensions of 10 rows,
+5 004 periods) every probe is charged 3 194, as if it descended about 10 000
+times, while the executor descends once: 141 index searches for 141 probes.
+The planner picks a hash semi join over a bitmap scan of 1.2 million rows,
+320 ms, instead of the nested loop, 1.7 ms. With the cap a probe costs 4.62
+and the nested loop wins. The regression test reproduces the same shape on
+500 000 rows.
+
+Full plans, before and after, and the script that builds the data:
+[wiki: Range cap example](https://github.com/danolivo/pg_skipscan_guard/wiki/Range-cap-example).
 
 ## How it hooks in
 
