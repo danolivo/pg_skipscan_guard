@@ -9,8 +9,12 @@
  *
  * Background.  In PostgreSQL 18 a btree index scan can skip a leading index
  * column that has no qual ("skip array") and still apply quals on the columns
- * after it.  Several consumers stop at the first match and charge only part
- * of a path's run cost:
+ * after it.  Both rules below apply to an index path whose leading columns
+ * 0..m-1 are fixed by equality, whose column m has no qual, and which has a
+ * qual on some later column.
+ *
+ * Rule 1, first match.  Several consumers stop at the first match and charge
+ * only part of a path's run cost:
  *
  *	- ORDER BY ... LIMIT, through the fraction of output rows it needs;
  *	- the inner side of a semi, anti or inner-unique nested loop (EXISTS,
@@ -22,11 +26,7 @@
  * determine the skipped column (a document determines its period), every
  * match sits in one group of the skipped column, and the scan has to visit,
  * on average, half of the groups before the first match.  Consumers that read
- * every row are not affected: they pay the total cost anyway.
- *
- * The rule.  For an index path whose leading columns 0..m-1 are fixed by
- * equality, column m has no qual, and some later column has one, we
- * estimate
+ * every row are not affected: they pay the total cost anyway.  We estimate
  *
  *		X_pref = ndistinct(x_0 .. x_{m-1})			  exponential backoff
  *		X_full = ndistinct(X_pref, x_m)				  exponential backoff
@@ -34,8 +34,24 @@
  *		D	   = first_match_fraction * S			  descents before a match
  *
  * and require the index startup cost to be at least the cost of D descents
- * plus the leaf pages they touch.  The total cost is left alone unless it
- * would fall below the new startup cost.
+ * plus the leaf pages they touch (first_match_cost()).
+ *
+ * Rule 2, range cap.  btcostestimate() charges a skip scan for one descent
+ * per distinct value of the skipped column in the whole table.  When the
+ * equality prefix selects a small group, which holds only a few of those
+ * values, the estimate can exceed the cost of reading that group by orders of
+ * magnitude, and a nested loop over the index loses to a scan of millions of
+ * rows.  Yet the scan never has to read more than that range: when skipping
+ * does not pay, nbtree moves along the leaf level instead of descending.  So
+ * the cost of the same index scan with the prefix quals only, plus one
+ * operator charge per suffix qual for every entry of the range, caps the
+ * total cost of the skip scan (prefix_range_cost()).  btcostestimate() falls
+ * back to range-scan costing by itself only when the descents exceed the
+ * number of index pages, so large indexes are the ones that need the cap.
+ *
+ * Combined: the total is lowered to the cap; the startup is raised to the
+ * first-match cost, but not above the cap; the total never falls below the
+ * startup.
  *
  * Exponential backoff: sort the per-column ndistinct values in descending
  * order and combine them as d1 * d2^(1/2) * d3^(1/4) * ..., clamped to the
