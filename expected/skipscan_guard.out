@@ -66,10 +66,11 @@ ORDER BY ts LIMIT 1;
 
 -- The guard reports only when it applies.
 SET skipscan_guard.report = on;
--- No ORDER BY: the path is unordered, nothing to guard.
+-- count(*) reads every row: the guard reports, but the plan cannot change.
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM reg
 WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid;
+NOTICE:  skipscan_guard: index "reg_ts_doc" skips column 2: X_pref=1 ndistinct=2000 S=2000.0 descents=1000.0 pages=361.5 startup 0.42 -> 1696.42 total 4142.42 -> 4142.42
                                                      QUERY PLAN                                                     
 --------------------------------------------------------------------------------------------------------------------
  Aggregate
@@ -109,4 +110,54 @@ RESET skipscan_guard.first_match_fraction;
 -- Out-of-range fraction is rejected
 SET skipscan_guard.first_match_fraction = 1.5;
 ERROR:  1.5 is outside the valid range for parameter "skipscan_guard.first_match_fraction" (0 .. 1)
+-- EXISTS: the inner side of a semi join stops at the first match, and the
+-- nested loop charges only 2 / (matches + 1) of the inner run cost.  The
+-- inner path has no pathkeys, yet the guard must apply.  Leave only the
+-- (part, ts, ...) index, so the alternative is a hashed seq scan.
+DROP INDEX reg_doc;
+CREATE TABLE docs AS
+SELECT md5((d * 97)::text)::uuid AS doc_id FROM generate_series(1, 20) d;
+VACUUM ANALYZE docs;
+SET skipscan_guard.enabled = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM docs
+WHERE EXISTS (SELECT 1 FROM reg
+              WHERE part = 0 AND doc_type = 1200 AND reg.doc_id = docs.doc_id);
+                                       QUERY PLAN                                        
+-----------------------------------------------------------------------------------------
+ Aggregate
+   ->  Nested Loop Semi Join
+         ->  Seq Scan on docs
+         ->  Index Only Scan using reg_ts_doc on reg
+               Index Cond: ((part = 0) AND (doc_type = 1200) AND (doc_id = docs.doc_id))
+(5 rows)
+
+SET skipscan_guard.enabled = on;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM docs
+WHERE EXISTS (SELECT 1 FROM reg
+              WHERE part = 0 AND doc_type = 1200 AND reg.doc_id = docs.doc_id);
+                           QUERY PLAN                           
+----------------------------------------------------------------
+ Aggregate
+   ->  Hash Join
+         Hash Cond: (reg.doc_id = docs.doc_id)
+         ->  HashAggregate
+               Group Key: reg.doc_id
+               ->  Seq Scan on reg
+                     Filter: ((part = 0) AND (doc_type = 1200))
+         ->  Hash
+               ->  Seq Scan on docs
+(9 rows)
+
+-- Same answer either way
+SELECT count(*) FROM docs
+WHERE EXISTS (SELECT 1 FROM reg
+              WHERE part = 0 AND doc_type = 1200 AND reg.doc_id = docs.doc_id);
+ count 
+-------
+    20
+(1 row)
+
+DROP TABLE docs;
 DROP TABLE reg;

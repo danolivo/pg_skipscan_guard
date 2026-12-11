@@ -1,7 +1,8 @@
 # pg_skipscan_guard
 
-A PostgreSQL 18 module that corrects the startup cost of an ordered btree
-skip scan, so that `ORDER BY ... LIMIT` stops making it look almost free.
+A PostgreSQL 18 module that corrects the startup cost of a btree skip scan,
+so that `ORDER BY ... LIMIT`, `EXISTS` and other consumers that stop at the
+first match stop making it look almost free.
 
 ## The problem
 
@@ -30,11 +31,18 @@ blocking sort gains nothing from `LIMIT`.
 This pattern is common in accounting schemas, where a register row carries
 both the document that produced it and that document's period.
 
+`LIMIT` is not the only consumer that charges a path for a fraction of its
+run. A semi, anti or inner-unique nested loop (`EXISTS`, `IN`, `NOT EXISTS`)
+charges its inner side `2 / (expected matches + 1)` of the run cost per
+probe, cursors and fractional subqueries do the same, and all of them charge
+the startup cost in full. The same even-spread assumption breaks in the same
+way, so the module works on the startup cost, which every such consumer
+pays. Consumers that read every row pay the total cost and are unaffected.
+
 ## The rule
 
 For an index path that
 
-* provides a useful sort order (it has pathkeys),
 * fixes columns `x1 .. x(m-1)` with equality,
 * has no qual on column `xm`,
 * and has a qual on some column after `xm`,
@@ -117,6 +125,12 @@ build, data in memory, no parallel workers):
 The second query shows the cost of the rule: the estimate is far too high,
 yet the skip scan survives because every alternative is worse.
 
+The regression test has an `EXISTS` case: 20 documents probed against a
+100 000-row register that has only the `(part, ts, ...)` index. Without the
+guard the planner takes a nested-loop semi join with the skip scan inside,
+about 370 index pages per probe, 62–70 ms; with it, a hashed sequential scan,
+20 ms.
+
 ## Limitations
 
 * Only the first skipped column is modelled. Further skipped columns between
@@ -129,8 +143,8 @@ yet the skip scan survives because every alternative is worse.
 * Exponential backoff assumes the prefix and `xm` are correlated. With
   `ndistinct(xm) > X_pref` it gives `S = ndistinct(xm) / sqrt(X_pref)`, which
   is larger than the independence estimate `ndistinct(xm) / X_pref`.
-* The same problem exists for a plain ordered index scan with a filter that
-  correlates with the order. That case is not covered yet.
+* The same problem exists for a plain index scan with a filter that
+  correlates with the index order. That case is not covered yet.
 
 ## Licence
 

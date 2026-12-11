@@ -1,21 +1,29 @@
 /*-------------------------------------------------------------------------
  *
  * pg_skipscan_guard.c
- *		Raise the startup cost of an ordered btree skip scan that filters on
- *		columns after the skipped one, so that LIMIT does not make it look
- *		free.
+ *		Raise the startup cost of a btree skip scan that filters on columns
+ *		after the skipped one, so that a consumer that stops at the first
+ *		match does not make it look free.
  *
  * Background.  In PostgreSQL 18 a btree index scan can skip a leading index
  * column that has no qual ("skip array") and still apply quals on the columns
- * after it.  Such a path keeps the index order, so under ORDER BY ... LIMIT
- * the planner prorates its cost by the expected fraction of output rows.  The
- * fraction assumes that matching rows are spread evenly over the scan.  When
- * the suffix quals determine the skipped column (a document determines its
- * period), all matches sit in one group of the skipped column, and the scan
- * has to visit, on average, half of the groups before the first match.
+ * after it.  Several consumers stop at the first match and charge only part
+ * of a path's run cost:
  *
- * The rule.  For an ordered index path whose leading columns 0..m-1 are fixed
- * by equality, column m has no qual, and some later column has one, we
+ *	- ORDER BY ... LIMIT, through the fraction of output rows it needs;
+ *	- the inner side of a semi, anti or inner-unique nested loop (EXISTS,
+ *	  IN, NOT EXISTS), through 2 / (expected matches + 1);
+ *	- cursors and other fractional paths.
+ *
+ * All of them assume that matching rows are spread evenly over the scan, and
+ * all of them charge the startup cost in full.  When the suffix quals
+ * determine the skipped column (a document determines its period), every
+ * match sits in one group of the skipped column, and the scan has to visit,
+ * on average, half of the groups before the first match.  Consumers that read
+ * every row are not affected: they pay the total cost anyway.
+ *
+ * The rule.  For an index path whose leading columns 0..m-1 are fixed by
+ * equality, column m has no qual, and some later column has one, we
  * estimate
  *
  *		X_pref = ndistinct(x_0 .. x_{m-1})			  exponential backoff
@@ -259,7 +267,13 @@ guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	btcostestimate(root, path, loop_count, indexStartupCost, indexTotalCost,
 				   indexSelectivity, indexCorrelation, indexPages);
 
-	if (!guard_enabled || path->path.pathkeys == NIL)
+	/*
+	 * No check of pathkeys here: a parameterized inner path of a semi join
+	 * usually has none, yet the join stops at its first match just as LIMIT
+	 * does.  A consumer that reads every row pays the total cost, which the
+	 * guard does not lower.
+	 */
+	if (!guard_enabled)
 		return;
 	if (index->tuples < 2 || index->pages < 1)
 		return;
@@ -373,7 +387,7 @@ void
 _PG_init(void)
 {
 	DefineCustomBoolVariable("skipscan_guard.enabled",
-							 "Charge the expected descents before the first match to the startup cost of an ordered btree skip scan.",
+							 "Charge the expected descents before the first match to the startup cost of a btree skip scan.",
 							 NULL,
 							 &guard_enabled,
 							 true,

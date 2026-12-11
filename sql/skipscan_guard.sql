@@ -45,7 +45,7 @@ ORDER BY ts LIMIT 1;
 -- The guard reports only when it applies.
 SET skipscan_guard.report = on;
 
--- No ORDER BY: the path is unordered, nothing to guard.
+-- count(*) reads every row: the guard reports, but the plan cannot change.
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM reg
 WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid;
@@ -68,4 +68,31 @@ RESET skipscan_guard.first_match_fraction;
 -- Out-of-range fraction is rejected
 SET skipscan_guard.first_match_fraction = 1.5;
 
+-- EXISTS: the inner side of a semi join stops at the first match, and the
+-- nested loop charges only 2 / (matches + 1) of the inner run cost.  The
+-- inner path has no pathkeys, yet the guard must apply.  Leave only the
+-- (part, ts, ...) index, so the alternative is a hashed seq scan.
+DROP INDEX reg_doc;
+CREATE TABLE docs AS
+SELECT md5((d * 97)::text)::uuid AS doc_id FROM generate_series(1, 20) d;
+VACUUM ANALYZE docs;
+
+SET skipscan_guard.enabled = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM docs
+WHERE EXISTS (SELECT 1 FROM reg
+              WHERE part = 0 AND doc_type = 1200 AND reg.doc_id = docs.doc_id);
+
+SET skipscan_guard.enabled = on;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM docs
+WHERE EXISTS (SELECT 1 FROM reg
+              WHERE part = 0 AND doc_type = 1200 AND reg.doc_id = docs.doc_id);
+
+-- Same answer either way
+SELECT count(*) FROM docs
+WHERE EXISTS (SELECT 1 FROM reg
+              WHERE part = 0 AND doc_type = 1200 AND reg.doc_id = docs.doc_id);
+
+DROP TABLE docs;
 DROP TABLE reg;
