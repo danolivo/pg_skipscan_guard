@@ -1,0 +1,71 @@
+LOAD 'pg_skipscan_guard';
+
+-- 2 000 documents with 50 lines each.  A document determines its timestamp.
+CREATE TABLE reg AS
+SELECT 0 AS part,
+       timestamp '2024-01-01' + d * interval '17 min' AS ts,
+       1200 AS doc_type,
+       md5(d::text)::uuid AS doc_id,
+       l AS line
+FROM generate_series(1, 2000) d, generate_series(1, 50) l;
+CREATE INDEX reg_ts_doc ON reg (part, ts, doc_type, doc_id, line);
+CREATE INDEX reg_doc    ON reg (part, doc_type, doc_id, line);
+-- Fix the statistics that the cost model depends on
+ALTER TABLE reg ALTER COLUMN ts SET (n_distinct = 2000);
+ALTER TABLE reg ALTER COLUMN doc_id SET (n_distinct = 2000);
+VACUUM ANALYZE reg;
+SET max_parallel_workers_per_gather = 0;
+
+-- One document under ORDER BY ts LIMIT 1.
+-- Without the guard the planner takes the skip scan over reg_ts_doc.
+SET skipscan_guard.enabled = off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM reg
+WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid
+ORDER BY ts LIMIT 1;
+
+-- With the guard it reads the document by reg_doc and sorts 50 rows.
+SET skipscan_guard.enabled = on;
+EXPLAIN (COSTS OFF)
+SELECT * FROM reg
+WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid
+ORDER BY ts LIMIT 1;
+
+-- Same answer either way
+SELECT ts, line FROM reg
+WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid
+ORDER BY ts, line LIMIT 1;
+
+-- A suffix qual that matches in every ts group: the skip scan stays.
+EXPLAIN (COSTS OFF)
+SELECT * FROM reg
+WHERE part = 0 AND doc_type = 1200 AND line = 7
+ORDER BY ts LIMIT 1;
+
+-- The guard reports only when it applies.
+SET skipscan_guard.report = on;
+
+-- No ORDER BY: the path is unordered, nothing to guard.
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg
+WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid;
+
+-- A range on the leading column is outside the model.
+EXPLAIN (COSTS OFF)
+SELECT * FROM reg
+WHERE part >= 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid
+ORDER BY ts LIMIT 1;
+
+-- A fraction of zero switches the charge off.
+SET skipscan_guard.first_match_fraction = 0;
+SET skipscan_guard.report = off;
+EXPLAIN (COSTS OFF)
+SELECT * FROM reg
+WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid
+ORDER BY ts LIMIT 1;
+RESET skipscan_guard.first_match_fraction;
+
+-- Out-of-range fraction is rejected
+SET skipscan_guard.first_match_fraction = 1.5;
+
+DROP TABLE reg;
