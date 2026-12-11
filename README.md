@@ -1,8 +1,16 @@
 # pg_skipscan_guard
 
-A PostgreSQL 18 module that corrects the startup cost of a btree skip scan,
-so that `ORDER BY ... LIMIT`, `EXISTS` and other consumers that stop at the
-first match stop making it look almost free.
+A PostgreSQL 18 module that corrects two errors in how the planner costs a
+btree skip scan:
+
+1. **First match.** `ORDER BY ... LIMIT`, `EXISTS` and other consumers that
+   stop at the first match make a skip scan look almost free when its matches
+   sit in one group of the skipped column.
+2. **Range cap.** The number of descents is taken from the table-wide
+   ndistinct of the skipped column, even when the equality prefix selects a
+   small group that holds only a few of its values. A skip scan can then cost
+   hundreds of times more than reading that group, and a nested loop over the
+   index loses to a scan of millions of rows.
 
 ## The problem
 
@@ -39,7 +47,7 @@ the startup cost in full. The same even-spread assumption breaks in the same
 way, so the module works on the startup cost, which every such consumer
 pays. Consumers that read every row pay the total cost and are unaffected.
 
-## The rule
+## Rule 1: first match
 
 For an index path that
 
@@ -75,6 +83,41 @@ for `S/2`. It still wins whenever every alternative costs more than that,
 which is the usual case, because those alternatives have to read and sort all
 matching rows.
 
+## Rule 2: range cap
+
+Whatever the skip array does, the scan never has to read more of the index
+than the range its equality prefix selects: when skipping does not pay,
+nbtree moves along the leaf level instead of descending. The module therefore
+costs the same index scan a second time with the prefix quals only, adds one
+operator charge per suffix qual for every entry of that range, and uses the
+result as an upper bound for the total cost of the skip scan. The startup cost
+from rule 1 is capped by the same bound.
+
+The problem this fixes looks like this. A register has an index on
+`(part, dimension, period, record_type, record_id, line)` and the query asks
+for the rows of two record types whose dimension is in a small temporary
+table:
+
+```sql
+SELECT ... FROM register r
+WHERE part = 0 AND (record_type = 3 OR record_type = 5)
+  AND EXISTS (SELECT 1 FROM dims d WHERE d.dimension = r.dimension);
+```
+
+PostgreSQL 18 turns the `OR` into `record_type = ANY('{3,5}')`, which becomes
+a skip-scan key behind `period`. Each probe of a nested loop is then charged
+for about `ndistinct(period) * 2` descents, although one dimension holds a
+handful of rows and periods. With 141 probes into a 7-million-row register
+(9 306 periods per probe in the estimate, 11 in reality) the planner chose
+a hash join over the 2 million rows of the two record types: 1 181 ms instead
+of 7.4 ms for the nested loop. `btcostestimate()` falls back to range-scan
+costing only when the descents exceed the number of index pages, so large
+indexes are the ones hit.
+
+The regression test reproduces it on 500 000 rows; on 3 million rows the
+guard changes 399 ms (hash semi join over a bitmap scan of 1.2 M rows) into
+4.7 ms (nested loop, 141 index searches for 141 probes).
+
 ## How it hooks in
 
 `get_relation_info_hook` replaces the cost estimator of each btree index with
@@ -92,8 +135,9 @@ SET skipscan_guard.report = on;           -- NOTICE on every adjustment
 
 | Parameter | Default | Meaning |
 |---|---|---|
-| `skipscan_guard.enabled` | `on` | Apply the rule |
-| `skipscan_guard.first_match_fraction` | `0.5` | Share of `S` scanned before the first match, 0..1 |
+| `skipscan_guard.enabled` | `on` | Apply both rules |
+| `skipscan_guard.range_cap` | `on` | Apply rule 2 |
+| `skipscan_guard.first_match_fraction` | `0.5` | Share of `S` scanned before the first match, 0..1; 0 switches rule 1 off |
 | `skipscan_guard.report` | `off` | Report each adjustment as a NOTICE |
 
 ## Build

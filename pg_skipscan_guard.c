@@ -1,9 +1,11 @@
 /*-------------------------------------------------------------------------
  *
  * pg_skipscan_guard.c
- *		Raise the startup cost of a btree skip scan that filters on columns
- *		after the skipped one, so that a consumer that stops at the first
- *		match does not make it look free.
+ *		Correct the cost of a btree skip scan that filters on columns after
+ *		the skipped one: raise its startup cost, so that a consumer that
+ *		stops at the first match does not make it look free (rule 1), and
+ *		cap its total cost by the cost of scanning the range its equality
+ *		prefix selects (rule 2, see prefix_range_cost()).
  *
  * Background.  In PostgreSQL 18 a btree index scan can skip a leading index
  * column that has no qual ("skip array") and still apply quals on the columns
@@ -75,6 +77,7 @@ PG_MODULE_MAGIC_EXT(.name = "pg_skipscan_guard",.version = "0.1");
 static bool guard_enabled = true;
 static double guard_first_match_fraction = 0.5;
 static bool guard_report = false;
+static bool guard_range_cap = true;
 
 static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 
@@ -237,14 +240,65 @@ ndistinct_backoff(double *nd, int n, double maxrows)
 /*
  * Cost estimator for btree indexes: btcostestimate() plus the startup guard.
  */
-static void
-guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
-					 Cost *indexStartupCost, Cost *indexTotalCost,
-					 Selectivity *indexSelectivity, double *indexCorrelation,
-					 double *indexPages)
+/*
+ * Rule 2: an upper bound for the total cost of a skip scan.
+ *
+ * Whatever the skip array does, the scan never has to read more of the index
+ * than the range that the equality prefix selects: when skipping does not
+ * pay, nbtree moves along the leaf level instead of descending.  So the cost
+ * of the same index scan with the prefix quals only, plus the evaluation of
+ * the suffix quals on every entry of that range, bounds the skip scan from
+ * above.
+ *
+ * btcostestimate() multiplies the number of descents by the table-wide
+ * ndistinct of the skipped column.  When the prefix selects a small group,
+ * which holds only a few values of that column, the estimate can exceed this
+ * bound by orders of magnitude, and a nested loop over the index loses to a
+ * scan of millions of rows.
+ */
+static Cost
+prefix_range_cost(PlannerInfo *root, IndexPath *path, double loop_count,
+				  int skipcol)
 {
 	IndexOptInfo *index = path->indexinfo;
-	int			skipcol;
+	IndexPath	prefix = *path;
+	List	   *prefix_clauses = NIL;
+	int			nsuffix = 0;
+	ListCell   *lc;
+	Cost		startup;
+	Cost		total;
+	Selectivity sel;
+	double		corr;
+	double		pages;
+	double		tuples;
+
+	foreach(lc, path->indexclauses)
+	{
+		IndexClause *iclause = lfirst_node(IndexClause, lc);
+
+		if (iclause->indexcol < skipcol)
+			prefix_clauses = lappend(prefix_clauses, iclause);
+		else
+			nsuffix += list_length(iclause->indexquals);
+	}
+	prefix.indexclauses = prefix_clauses;
+
+	btcostestimate(root, &prefix, loop_count, &startup, &total, &sel, &corr,
+				   &pages);
+	list_free(prefix_clauses);
+
+	tuples = clamp_row_est(sel * index->rel->tuples);
+	return total + tuples * nsuffix * cpu_operator_cost;
+}
+
+/*
+ * Rule 1: the cost of the descents before the first match, or -1 if the
+ * rule does not apply.  See the file header.
+ */
+static Cost
+first_match_cost(PlannerInfo *root, IndexOptInfo *index, int skipcol,
+				 double *x_pref_out, double *nd_skip_out, double *groups_out)
+{
 	double	   *nd;
 	double		x_pref;
 	double		x_full;
@@ -254,33 +308,12 @@ guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	double		groups;
 	double		descents;
 	double		leaf_pages;
+	double		group_tuples;
 	double		pages;
 	double		descent_cpu;
-	double		group_tuples;
 	double		cpu;
-	double		guard;
 	double		spc_random_page_cost;
 	double		spc_seq_page_cost;
-	Cost		old_startup;
-	Cost		old_total;
-
-	btcostestimate(root, path, loop_count, indexStartupCost, indexTotalCost,
-				   indexSelectivity, indexCorrelation, indexPages);
-
-	/*
-	 * No check of pathkeys here: a parameterized inner path of a semi join
-	 * usually has none, yet the join stops at its first match just as LIMIT
-	 * does.  A consumer that reads every row pays the total cost, which the
-	 * guard does not lower.
-	 */
-	if (!guard_enabled)
-		return;
-	if (index->tuples < 2 || index->pages < 1)
-		return;
-
-	skipcol = find_skipped_column(index, path);
-	if (skipcol < 0)
-		return;
 
 	/* skipcol + 1 values: prefix columns, then the skipped column */
 	nd = palloc_array(double, skipcol + 1);
@@ -289,10 +322,10 @@ guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 		if (!index_column_ndistinct(root, index, col, &nd[col]))
 		{
 			if (guard_report)
-				elog(NOTICE, "skipscan_guard: index \"%s\": no ndistinct for column %d, guard not applied",
+				elog(NOTICE, "skipscan_guard: index \"%s\": no ndistinct for column %d, first-match rule not applied",
 					 get_rel_name(index->indexoid), col + 1);
 			pfree(nd);
-			return;
+			return -1;
 		}
 	}
 
@@ -306,9 +339,13 @@ guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	pfree(nd);
 
 	groups = x_full / x_pref;	/* S */
+	*x_pref_out = x_pref;
+	*nd_skip_out = nd_skip;
+	*groups_out = groups;
+
 	descents = guard_first_match_fraction * groups;		/* D */
 	if (descents <= 1.0)
-		return;					/* btcostestimate already charged one */
+		return -1;				/* btcostestimate already charged one */
 
 	/*
 	 * Each descent costs what btcostestimate charges for one: about log2(N)
@@ -335,24 +372,82 @@ guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 	get_tablespace_page_costs(index->reltablespace,
 							  &spc_random_page_cost, &spc_seq_page_cost);
 
-	guard = cpu + pages * spc_random_page_cost;
+	return cpu + pages * spc_random_page_cost;
+}
+
+/*
+ * Cost estimator for btree indexes: btcostestimate() plus both rules.
+ */
+static void
+guard_btcostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
+					 Cost *indexStartupCost, Cost *indexTotalCost,
+					 Selectivity *indexSelectivity, double *indexCorrelation,
+					 double *indexPages)
+{
+	IndexOptInfo *index = path->indexinfo;
+	int			skipcol;
+	Cost		old_startup;
+	Cost		old_total;
+	Cost		cap = -1;
+	Cost		guard = -1;
+	Cost		startup;
+	Cost		total;
+	double		x_pref = 0;
+	double		nd_skip = 0;
+	double		groups = 0;
+
+	btcostestimate(root, path, loop_count, indexStartupCost, indexTotalCost,
+				   indexSelectivity, indexCorrelation, indexPages);
+
+	/*
+	 * No check of pathkeys here: a parameterized inner path of a semi join
+	 * usually has none, yet the join stops at its first match just as LIMIT
+	 * does.  A consumer that reads every row pays the total cost, which the
+	 * first-match rule does not lower.
+	 */
+	if (!guard_enabled)
+		return;
+	if (index->tuples < 2 || index->pages < 1)
+		return;
+
+	skipcol = find_skipped_column(index, path);
+	if (skipcol < 0)
+		return;
 
 	old_startup = *indexStartupCost;
 	old_total = *indexTotalCost;
 
-	if (guard > *indexStartupCost)
-	{
-		*indexStartupCost = guard;
-		if (*indexTotalCost < *indexStartupCost)
-			*indexTotalCost = *indexStartupCost;
-	}
+	if (guard_range_cap)
+		cap = prefix_range_cost(root, path, loop_count, skipcol);
+	if (guard_first_match_fraction > 0)
+		guard = first_match_cost(root, index, skipcol,
+								 &x_pref, &nd_skip, &groups);
+
+	/*
+	 * Combine: the bound lowers the total; the first-match charge raises the
+	 * startup, but never above the bound, because reading the whole prefix
+	 * range always finds the first match if there is one.  The total never
+	 * falls below the startup.
+	 */
+	total = old_total;
+	startup = old_startup;
+	if (cap >= 0 && cap < total)
+		total = cap;
+	if (guard > startup)
+		startup = guard;
+	if (cap >= 0 && startup > cap)
+		startup = Max(cap, old_startup);
+	if (total < startup)
+		total = startup;
+
+	*indexStartupCost = startup;
+	*indexTotalCost = total;
 
 	if (guard_report)
-		elog(NOTICE, "skipscan_guard: index \"%s\" skips column %d: X_pref=%.0f ndistinct=%.0f S=%.1f descents=%.1f pages=%.1f startup %.2f -> %.2f total %.2f -> %.2f",
-			 get_rel_name(index->indexoid), skipcol + 1, x_pref,
-			 nd_skip,
-			 groups, descents, pages,
-			 old_startup, *indexStartupCost, old_total, *indexTotalCost);
+		elog(NOTICE, "skipscan_guard: index \"%s\" skips column %d: X_pref=%.0f ndistinct=%.0f S=%.1f first-match=%.2f range-cap=%.2f startup %.2f -> %.2f total %.2f -> %.2f",
+			 get_rel_name(index->indexoid), skipcol + 1, x_pref, nd_skip,
+			 groups, guard, cap,
+			 old_startup, startup, old_total, total);
 }
 
 /*
@@ -402,6 +497,15 @@ _PG_init(void)
 							 0.5,
 							 0.0,
 							 1.0,
+							 PGC_USERSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("skipscan_guard.range_cap",
+							 "Cap the total cost of a btree skip scan by the cost of scanning the range its equality prefix selects.",
+							 NULL,
+							 &guard_range_cap,
+							 true,
 							 PGC_USERSET,
 							 0,
 							 NULL, NULL, NULL);

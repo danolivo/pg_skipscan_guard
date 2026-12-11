@@ -70,7 +70,7 @@ SET skipscan_guard.report = on;
 EXPLAIN (COSTS OFF)
 SELECT count(*) FROM reg
 WHERE part = 0 AND doc_type = 1200 AND doc_id = md5('1500')::uuid;
-NOTICE:  skipscan_guard: index "reg_ts_doc" skips column 2: X_pref=1 ndistinct=2000 S=2000.0 descents=1000.0 pages=361.5 startup 0.42 -> 1696.42 total 4142.42 -> 4142.42
+NOTICE:  skipscan_guard: index "reg_ts_doc" skips column 2: X_pref=1 ndistinct=2000 S=2000.0 first-match=1696.42 range-cap=4142.42 startup 0.42 -> 1696.42 total 4142.42 -> 4142.42
                                                      QUERY PLAN                                                     
 --------------------------------------------------------------------------------------------------------------------
  Aggregate
@@ -161,3 +161,88 @@ WHERE EXISTS (SELECT 1 FROM reg
 
 DROP TABLE docs;
 DROP TABLE reg;
+-- Rule 2, range cap.  A register with 50 000 small dimension groups of 10
+-- rows, 1 000 periods overall but only a few per group, and an index whose
+-- dimension prefix is followed by the period and then the record type.  PG18
+-- turns the OR on rtype into "= ANY" and makes it a skip-scan key behind the
+-- period.  btcostestimate then charges every probe for about
+-- ndistinct(period) * 2 descents, and the nested loop over the index loses
+-- to a scan of all rows of the two record types.
+CREATE TABLE reg2 AS
+SELECT 0 AS part, d AS dim,
+       timestamp '2020-01-01' + ((d::bigint * 7919 + l * 104729) % 1000) * interval '6 hours' AS period,
+       (ARRAY[1,2,3,3,4,5,6,7,5,8])[1 + (d + l) % 10] AS rtype,
+       (d * 13 + l) % 100000 AS rid, l AS line
+FROM generate_series(1, 50000) d, generate_series(1, 10) l;
+CREATE INDEX reg2_dim ON reg2 (part, dim, period, rtype, rid, line);
+CREATE INDEX reg2_rec ON reg2 (part, rtype, rid, line);
+ALTER TABLE reg2 ALTER COLUMN period SET (n_distinct = 1000);
+ALTER TABLE reg2 ALTER COLUMN dim SET (n_distinct = 50000);
+CREATE TABLE dims AS SELECT (g * 2087) % 50000 + 1 AS dim FROM generate_series(1, 141) g;
+VACUUM ANALYZE reg2, dims;
+SET skipscan_guard.enabled = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Aggregate
+   ->  Hash Semi Join
+         Hash Cond: (reg2.dim = dims.dim)
+         ->  Bitmap Heap Scan on reg2
+               Recheck Cond: ((part = 0) AND ((rtype = 3) OR (rtype = 5)))
+               ->  Bitmap Index Scan on reg2_rec
+                     Index Cond: ((part = 0) AND (rtype = ANY ('{3,5}'::integer[])))
+         ->  Hash
+               ->  Seq Scan on dims
+(9 rows)
+
+-- The first-match rule alone does not help: the total is too high.
+SET skipscan_guard.enabled = on;
+SET skipscan_guard.range_cap = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+                                     QUERY PLAN                                      
+-------------------------------------------------------------------------------------
+ Aggregate
+   ->  Hash Semi Join
+         Hash Cond: (reg2.dim = dims.dim)
+         ->  Bitmap Heap Scan on reg2
+               Recheck Cond: ((part = 0) AND ((rtype = 3) OR (rtype = 5)))
+               ->  Bitmap Index Scan on reg2_rec
+                     Index Cond: ((part = 0) AND (rtype = ANY ('{3,5}'::integer[])))
+         ->  Hash
+               ->  Seq Scan on dims
+(9 rows)
+
+-- The cap brings each probe down to the cost of reading its group.
+SET skipscan_guard.range_cap = on;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+                                             QUERY PLAN                                             
+----------------------------------------------------------------------------------------------------
+ Aggregate
+   ->  Nested Loop
+         ->  HashAggregate
+               Group Key: dims.dim
+               ->  Seq Scan on dims
+         ->  Index Only Scan using reg2_dim on reg2
+               Index Cond: ((part = 0) AND (dim = dims.dim) AND (rtype = ANY ('{3,5}'::integer[])))
+(7 rows)
+
+-- Same answer either way
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+ count 
+-------
+   564
+(1 row)
+
+DROP TABLE dims;
+DROP TABLE reg2;

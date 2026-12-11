@@ -96,3 +96,52 @@ WHERE EXISTS (SELECT 1 FROM reg
 
 DROP TABLE docs;
 DROP TABLE reg;
+
+-- Rule 2, range cap.  A register with 50 000 small dimension groups of 10
+-- rows, 1 000 periods overall but only a few per group, and an index whose
+-- dimension prefix is followed by the period and then the record type.  PG18
+-- turns the OR on rtype into "= ANY" and makes it a skip-scan key behind the
+-- period.  btcostestimate then charges every probe for about
+-- ndistinct(period) * 2 descents, and the nested loop over the index loses
+-- to a scan of all rows of the two record types.
+CREATE TABLE reg2 AS
+SELECT 0 AS part, d AS dim,
+       timestamp '2020-01-01' + ((d::bigint * 7919 + l * 104729) % 1000) * interval '6 hours' AS period,
+       (ARRAY[1,2,3,3,4,5,6,7,5,8])[1 + (d + l) % 10] AS rtype,
+       (d * 13 + l) % 100000 AS rid, l AS line
+FROM generate_series(1, 50000) d, generate_series(1, 10) l;
+CREATE INDEX reg2_dim ON reg2 (part, dim, period, rtype, rid, line);
+CREATE INDEX reg2_rec ON reg2 (part, rtype, rid, line);
+ALTER TABLE reg2 ALTER COLUMN period SET (n_distinct = 1000);
+ALTER TABLE reg2 ALTER COLUMN dim SET (n_distinct = 50000);
+CREATE TABLE dims AS SELECT (g * 2087) % 50000 + 1 AS dim FROM generate_series(1, 141) g;
+VACUUM ANALYZE reg2, dims;
+
+SET skipscan_guard.enabled = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+
+-- The first-match rule alone does not help: the total is too high.
+SET skipscan_guard.enabled = on;
+SET skipscan_guard.range_cap = off;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+
+-- The cap brings each probe down to the cost of reading its group.
+SET skipscan_guard.range_cap = on;
+EXPLAIN (COSTS OFF)
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+
+-- Same answer either way
+SELECT count(*) FROM reg2
+WHERE part = 0 AND (rtype = 3 OR rtype = 5)
+  AND EXISTS (SELECT 1 FROM dims WHERE dims.dim = reg2.dim);
+
+DROP TABLE dims;
+DROP TABLE reg2;
